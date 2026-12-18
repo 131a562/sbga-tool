@@ -7,7 +7,7 @@
 //   音击主数据停更时，otoge-db 有、主数据还没有的新曲也从这里加
 // 国服：落雪查分器（LXNS）— maimai / 中二的国服收录、国服定数、国服版本（和水鱼查分器的定数一致）
 // 书签用的定数文件：data/feed/ 下，格式和 otoge-db / reiwa.f5.si（音击书签原来的定数表）一样，定数换成这里的值
-// 谱面确认页：sdvx.in — 中二 / 音击每个谱面的链接；otoge-db 和主数据都没有的谱师、物量也从这里补
+// 谱面确认页：sdvx.in — 中二 / 音击每个谱面的链接（两边都是曲目 JSON + viewer.php）；otoge-db 和主数据都没有的谱师、物量也从这里补
 // 音击参考定数：Tachi 的谱面库 — 现行定数还没测出来的谱面，用 Re:Fresh 初期的值作参考（只在等级和现在一样时采用）；
 //   LUNATIC 里哪些是原曲的 Re:MASTER 也按 Tachi 的分类
 // 中文别名：落雪查分器（LXNS）的别名表 — maimai / 中二，只用来搜曲名和在卡片页显示
@@ -571,88 +571,52 @@ async function applySdvxChuni(entries) {
 }
 
 async function applySdvxOngeki(entries) {
-  // 每个谱面的链接：「05/05146exp.htm」「luna/05106luna.htm」（otoge-db 给的不带 .htm）
-  // EXPERT 以上都有链接的条目，它的 sort.js 就不用再下载了。
-  // 但「ソロver.」和原曲共用一份谱面，原曲缺链接时不能因为ソロver. 有就跳过：只算只有一个条目用到的编号
-  const users = new Map(), done = new Map();
+  // sdvx.in 的音击在 2026 年 12 月改成和中二一样：曲目 JSON（songs01〜 / songs_del）+ viewer.php?id=…&diff=…。
+  // 以前的「05/05016mst.htm」「luna/01016luna.htm」（otoge-db 给的也是这种）都跳回首页了，统一换成新地址
+  const files = [...Array.from({ length: 20 }, (_, i) => `songs${String(i + 1).padStart(2, '0')}`), 'songs_del'];
+  const all = (await pool(files, 4, async (f) => (await sdvxGet(`/ongeki/_/json/${f}.json`, true)) || [])).flat().filter((o) => o?.id && o.levels);
+  if (all.length < 800) throw new Error(`sdvx.in 的音击曲目太少（${all.length}），格式可能变了`);
+  const findS = indexer(all);
+  const byId = new Map(all.map((o) => [String(o.id), o]));
+  // 难度 → sdvx.in 的键。rem = 原曲的 Re:MASTER；sdvx.in 没有单独的 LUNATIC 了
+  const KEY = { basic: 'bsc', advanced: 'adv', expert: 'exp', master: 'mst', remaster: 'rem', lunatic: 'rem' };
+  const view = (id, diff) => `_/viewer.php?id=${encodeURIComponent(id)}&diff=${diff}`;
+  const oldId = (e) => e.charts.map((c) => c.link?.match(/^(?:\d+|luna)\/(\d{5})[a-z]+\d*(?:\.htm)?$/)?.[1]).find((id) => id && byId.has(id));
+  const st = { songs: 0, links: 0, designers: 0, notes: 0, byOldId: 0, unmatched: [] };
   for (const e of entries) {
-    for (const c of e.charts) if (c.link && !c.link.endsWith('.htm')) c.link += '.htm';
-    const complete = !e.charts.some((c) => c.d !== 'basic' && c.d !== 'advanced' && !c.link);
-    const keys = new Set();
+    // 「曲名 -角色ソロver.-」和 Earthly Light 的「-○○ ver.-」：谱面和原曲一样，sdvx.in 上只有原曲那一份。
+    // 先按曲名（ソロver. 再按原曲名）找；找不到时用 otoge-db 旧地址里的编号（它对这些曲目给的就是原曲的编号）
+    const base = e.title.match(/^(.+?)\s*-[^-]+ソロver\.-$/)?.[1];
+    let o = findS(e.title, e.artist) || (base && findS(base, e.artist)) || null;
+    if (!o) { const id = oldId(e); if (id) { o = byId.get(id); st.byOldId++; } }
+    for (const c of e.charts) c.link = undefined;
+    if (!o) { if (Object.values(e.regions || {}).some(Boolean)) st.unmatched.push(e.title); continue; }
+    st.songs++;
+    const hasRem = e.charts.some((c) => c.d === 'remaster');
     for (const c of e.charts) {
-      const m = c.link?.match(/^(luna|\d+)\/(\d+)[a-z]+\.htm$/);
-      if (m) keys.add(`${m[1]}/${m[2]}`);
+      const k = KEY[c.d];
+      const lv = k && o.levels[k];
+      if (!lv || String(lv).startsWith('_')) continue; // 「_」开头 = sdvx.in 没有这个谱面的图
+      // LUNATIC 只在没有 Re:MASTER、等级也和 sdvx.in 的 Re:MASTER 一样时算同一张谱面
+      if (c.d === 'lunatic' && (hasRem || String(lv) !== c.lv)) continue;
+      c.link = view(o.id, k);
+      st.links++;
+      const des = desName(o.designer?.[k]);
+      if (!c.des && des) { c.des = des; st.designers++; }
+      const total = num(o[k]?.combo), bell = num(o[k]?.bell);
+      if (!c.notes?.total && total) { c.notes = { ...c.notes, total, bell: c.notes?.bell ?? bell }; st.notes++; }
     }
-    for (const k of keys) { users.set(k, (users.get(k) || 0) + 1); if (complete) done.set(k, (done.get(k) || 0) + 1); }
-  }
-  const known = new Set([...done].filter(([k, n]) => n === 1 && users.get(k) === 1).map(([k]) => k));
-  const pages = await pool(Array.from({ length: 16 }, (_, i) => i), 4, (i) => sdvxGet(`/ongeki/sort/${i}.htm`));
-  const all = new Set();
-  for (const p of pages) for (const m of (p || '').matchAll(/\/ongeki\/([a-z0-9]+)\/js\/(\d+)(?:sort|luna)\.js/g)) all.add(`${m[1]}/${m[2]}`);
-  if (all.size < 500) throw new Error(`sdvx.in 的音击曲目太少（${all.size}），格式可能变了`);
-  const todo = [...all].filter((k) => !known.has(k));
-  const D = { B: 'basic', A: 'advanced', E: 'expert', M: 'master', L: 'lunatic' };
-  const songs = (await pool(todo, 4, async (k) => {
-    const [dir, id] = k.split('/');
-    const js = await sdvxGet(`/ongeki/${dir}/js/${id}${dir === 'luna' ? 'luna' : 'sort'}.js`);
-    if (!js) return null;
-    const v = (name) => js.match(new RegExp(`var ${name}${id}="(.*?)";`))?.[1];
-    const s = { title: htmlText(v('TITLE')), artist: htmlText(v('ARTIST')).replace(/^\/\s*/, ''), charts: {} };
-    // 只认真的链接（<a href=…>）：sdvx.in 没做图的难度写的是 <href=…>
-    for (const m of js.matchAll(new RegExp(`var LV${id}([BAEML])=".*?<a href=/ongeki/([a-z0-9]+/\\d+[a-z]+\\.htm)><img src=/ongeki/files/lv/[a-z]+_?([0-9]+\\+?)\\.png`, 'g'))) {
-      const L = m[1];
-      s.charts[D[L]] = {
-        link: m[2],
-        lv: m[3],
-        des: desName(js.match(new RegExp(`var CR${id}${L}="(.*?)";`))?.[1]?.replace(/.*NOTES DESIGNER \/ /, '')),
-        total: num(htmlText(js.match(new RegExp(`var CH${id}${L}="(.*?)";`))?.[1]).replace(/^CHAIN/, '')),
-        bell: num(htmlText(js.match(new RegExp(`var BL${id}${L}="(.*?)";`))?.[1]).replace(/^BELL/, '')),
-      };
-    }
-    return s.title ? s : null;
-  })).filter(Boolean);
-
-  const st = { fetched: todo.length, songs: 0, links: 0, designers: 0, notes: 0, noImage: 0, unmatched: [] };
-  const findStd = indexer(entries.filter((e) => e.type === 'std'));
-  const byTitle = new Map(), solos = new Map();
-  for (const e of entries) {
-    const t = norm(e.title);
-    if (!byTitle.has(t)) byTitle.set(t, []);
-    byTitle.get(t).push(e);
-    // 「曲名 -角色ソロver.-」：谱面和原曲一样，sdvx.in 上只有原曲那一份
-    const base = e.type === 'std' && e.title.match(/^(.+?)\s*-[^-]+ソロver\.-$/)?.[1];
-    if (base) {
-      if (!solos.has(norm(base))) solos.set(norm(base), []);
-      solos.get(norm(base)).push(e);
-    }
-  }
-  const fill = (c, x) => {
-    if (c.link) return;
-    c.link = x.link;
-    st.links++;
-    if (!c.des && x.des) { c.des = x.des; st.designers++; }
-    if (!c.notes?.total && x.total) { c.notes = { ...c.notes, total: x.total, bell: c.notes?.bell ?? x.bell }; st.notes++; }
-  };
-  for (const s of songs) {
-    let hit = false;
-    for (const [d, x] of Object.entries(s.charts)) {
-      if (d === 'lunatic') {
-        // LUNATIC 的图可能对应原曲的 Re:MASTER / LUNATIC，或单独的 LUNATIC 条目：找同名、等级相同的（优先还没有链接的）
-        const cands = (byTitle.get(norm(s.title)) || []).flatMap((e) => e.charts.filter((c) => c.d === 'lunatic' || c.d === 'remaster'));
-        const c = cands.find((c) => c.lv === x.lv && !c.link) || cands.find((c) => c.lv === x.lv) || (cands.length === 1 ? cands[0] : null);
-        if (c) { fill(c, x); hit = true; }
-        continue;
-      }
-      for (const e of [findStd(s.title, s.artist), ...(solos.get(norm(s.title)) || [])]) {
-        const c = e?.charts.find((c) => c.d === d);
-        if (c) { fill(c, x); hit = true; }
-      }
-    }
-    if (hit) st.songs++;
-    else if (!Object.keys(s.charts).length) st.noImage++; // sdvx.in 上这首歌一张谱面图都没有
-    else st.unmatched.push(s.title);
   }
   return st;
+}
+
+// sdvx.in 读不到时（音击）：把旧地址换算成新地址（luna/ = 原曲的 Re:MASTER）；换算不了的去掉，免得跳回首页
+function sdvxOngekiFallback(entries) {
+  const D = { bas: 'bsc', bsc: 'bsc', adv: 'adv', exp: 'exp', mst: 'mst', luna: 'rem' };
+  for (const e of entries) for (const c of e.charts) {
+    const m = c.link?.match(/^(?:\d+|luna)\/(\d{5})(bas|bsc|adv|exp|mst|luna)(?:\.htm)?$/);
+    c.link = m ? `_/viewer.php?id=${m[1]}&diff=${D[m[2]]}` : undefined;
+  }
 }
 
 // sdvx.in 读不到时（中二）：把 otoge-db 的旧地址换算成新地址；WORLD'S END 的编号对不上，只能去掉
@@ -780,7 +744,7 @@ for (const game of GAMES) {
     }
     if (typeof stats[game].sdvx === 'string') { // 没读 sdvx.in：只能用 otoge-db 的链接
       if (game === 'chunithm') sdvxChuniFallback(songs);
-      else for (const e of songs) for (const c of e.charts) if (c.link && !c.link.endsWith('.htm')) c.link += '.htm';
+      else sdvxOngekiFallback(songs);
     }
   }
   const data = {
